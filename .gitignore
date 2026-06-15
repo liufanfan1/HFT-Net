@@ -1,0 +1,16 @@
+__pycache__/
+.vscode/
+logs/
+Fusion_results/
+Segmentation_results/
+experiment_records/
+
+dataSet/
+MSRS/
+IVIF_ZOO/
+model/
+*.pth
+*.pt
+*.ckpt
+
+.DS_Store

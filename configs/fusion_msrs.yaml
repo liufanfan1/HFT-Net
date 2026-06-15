@@ -1,0 +1,153 @@
+seed: 3407  # 全局随机种子，训练和测试都会使用
+
+# GPU 与运行时设置
+cuda:
+  visible_devices: "0"      # 等价于 CUDA_VISIBLE_DEVICES
+  launch_blocking: "0"      # 调试 CUDA 报错时可改成 "1"
+  gpu: 0                    # 代码内部默认使用的 GPU 编号
+  map_location: "cuda:0"    # torch.load 时的默认映射设备
+
+# 日志目录
+logging:
+  log_dir: logs
+
+# 模型与权重保存设置
+model:
+  method: Fusion            # 普通融合模型实验名，同时也是 model/ 下的子目录名
+  output_dir: model         # 模型输出根目录
+  n_classes: 9              # 分割类别数
+
+  # 融合模型权重
+  fusion_stage1_file: fusion_model_1.pth
+  fusion_stage2_file: fusion_model_2.pth
+  fusion_model_file: fusion_model_2.pth   # test.py 默认读取的融合权重
+
+  # 分割模型权重
+  segmentation_model_file: segmentation_model_final.pth
+  resnet18_path: /24085403037/24085403037/HitFusion/resnet18-5c106cde.pth  # BiSeNet backbone 预训练权重
+  load_pretrained_seg: false              # true 时先加载 pretrained_seg_path 再训练分割模型
+  pretrained_seg_path: model/model_final.pth
+
+# 数据路径
+data:
+  dataset_name: MSRS
+
+  # 融合训练/测试使用的红外、可见光与标签路径
+  # test.py 会根据 testing.split 选择其中一个 split
+  fusion:
+    train:
+      vi_dir: dataSet/MSRS/train/vi
+      ir_dir: dataSet/MSRS/train/ir
+      label_dir: dataSet/MSRS/train/Segmentation_labels
+    val:
+      vi_dir: dataSet/MSRS/val/vi
+      ir_dir: dataSet/MSRS/val/ir
+      label_dir: dataSet/MSRS/val/Segmentation_labels
+    test:
+      vi_dir: dataSet/MSRS/test/vi
+      ir_dir: dataSet/MSRS/test/ir
+      label_dir: null       # 纯测试集若没有标签，可以保持为 null
+
+  # 分割模型训练时读取的融合图像与标签路径
+  # 第 1 阶段 run_fusion("train", stage=1) 现在会按 method 自动分目录保存到:
+  #   MSRS/Fusion/Fusion/train/MSRS
+  # 如果这里设为 null，train.py 会自动使用上面的规则来找训练分割模型所需的融合图像。
+  segmentation:
+    mode: train
+    image_root: null
+    label_root: dataSet/MSRS/train/Segmentation_labels
+
+  # run_fusion() 生成融合图像的输出根目录
+  # 实际保存目录 = fused_output_root / method / split / dataset_name
+  fused_output_root: MSRS/Fusion
+
+training:
+  # 融合模型训练参数
+  fusion:
+    batch_size: 4
+    test_batch_size: 1      # run_fusion() 生成融合图像时的 batch size
+    num_workers: 4
+    test_num_workers: 4
+    lr_start: 0.001
+    lr_decay: 0.75
+    epochs: 100
+    log_interval: 100
+
+    # 第 1 阶段只使用融合损失
+    split_without_seg: train
+
+    # 第 2 阶段使用冻结分割模型提供语义损失
+    split_with_seg: train
+    seg_loss_weight: 1.0
+    seg_n_min_divisor: 8
+
+    # 普通模型默认不启用中间特征辅助语义监督
+    aux_seg:
+      enabled: false
+      main_weight: 1.0
+      half_weight: 0.3
+      quarter_weight: 0.1
+
+  # 分割模型 BiSeNet 训练参数
+  segmentation:
+    batch_size: 6
+    num_workers: 2
+    cropsize: [640, 480]
+    ignore_idx: 255
+    score_thres: 0.7
+    momentum: 0.9
+    weight_decay: 0.0005
+    lr_start: 0.01
+    max_iter: 80000
+    power: 0.9
+    warmup_steps: 1000
+    warmup_start_lr: 0.00001
+    iter_start_per_stage: 20000
+    iter_nums: 20000        # 注意：这里是 iteration 数，不是 epoch 数
+    msg_iter: 200
+    n_min_divisor: 16
+
+# 验证集与最优权重保存
+validation:
+  fusion:
+    enabled: true
+    split: val
+    batch_size: 1
+    num_workers: 4
+    save_last: true         # 额外保存 fusion_model_1_last.pth / fusion_model_2_last.pth
+
+  segmentation:
+    enabled: true
+    mode: val
+    batch_size: 1
+    num_workers: 2
+    save_last: true         # 额外保存 segmentation_model_final_last.pth
+
+# 训练工作流控制
+workflow:
+  fusion_output_split: train  # 第 1 阶段结束后，生成哪个 split 的融合图供分割模型训练
+
+# 融合测试/推理参数
+testing:
+  split: val
+  batch_size: 1
+  num_workers: 8
+  compute_metrics: true     # 是否计算 EN/SD/SF/MI/SCD/VIF/Qabf/SSIM
+
+  # 优先级:
+  # 1. 如果 fusion_model_path 不为空，优先直接加载它
+  # 2. 否则加载 model/<method>/<fusion_model_file>
+  fusion_model_path: null
+
+  fused_dir: Fusion_results/Fusion/images
+  metrics_csv: Fusion_results/Fusion/metrics.csv
+
+# 常用命令
+# 训练普通模型:
+#   python train.py --config configs/fusion_msrs.yaml
+#
+# 测试普通模型:
+#   python test.py --config configs/fusion_msrs.yaml
+#
+# 指定第一阶段权重测试:
+#   python test.py --config configs/fusion_msrs.yaml --fusion_model_path model/Fusion/fusion_model_1.pth

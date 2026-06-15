@@ -1,0 +1,211 @@
+seed: 3407
+cuda:
+  visible_devices: "0"
+  launch_blocking: "0"
+  gpu: 0
+  map_location: "cuda:0"
+
+logging:
+  log_dir: logs
+
+model:
+  method: FusionLiteTeacherPriorMutualReliabilityWeighted
+  output_dir: model
+  n_classes: 9
+  fusion_stage1_file: fusion_lite_model_1.pth
+  fusion_stage2_file: fusion_lite_model_2.pth
+
+  fusion_model_file: fusion_lite_model_2.pth   # 测试模型时使用的融合模型权重文件
+
+  segmentation_model_file: segmentation_model_final.pth
+  resnet18_path: /24085403037/24085403037/HitFusion/resnet18-5c106cde.pth
+  load_pretrained_seg: false
+  pretrained_seg_path:
+  # 这是可靠性门控模块，它的目标是判断某个局部区域更应该相信可见光，还是更相信红外，从而动态调整互蒸馏的权重。通过引入亮度可靠性和红外显著性，可以让模型在训练过程中更有针对性地学习融合特征，提升最终的融合性能。
+  reliability:
+    enabled: true                   # 开启正态亮度可靠性与红外显著性门控
+    local_kernel: 31                # 局部亮度/红外背景估计窗口
+    lum_mu: 0.5                     # 正态分布中心，亮度接近 0.5 时可见光最可靠
+    lum_sigma: 0.3                # 正态分布宽度，越大越宽容过暗/过亮区域
+    lum_min_rel: 0.15               # 可见光亮度可靠性下限，避免完全压制可见光
+    lambda_rel: 0.05                # 可靠性门控调制 learned gate 的强度
+    use_visible_reliability: true   # 使用 R_vi = R_lum * R_edge
+    use_infrared_saliency: true     # 使用 S_ir 和 E_ir
+
+data:
+  dataset_name: MSRS
+
+  fusion:
+    train:
+      vi_dir: dataSet/MSRS/train/vi
+      ir_dir: dataSet/MSRS/train/ir
+      label_dir: dataSet/MSRS/train/Segmentation_labels
+    val:
+      vi_dir: dataSet/MSRS/val/vi
+      ir_dir: dataSet/MSRS/val/ir
+      label_dir: dataSet/MSRS/val/Segmentation_labels
+    test:
+      vi_dir: dataSet/MSRS/test/vi
+      ir_dir: dataSet/MSRS/test/ir
+      label_dir: null
+
+  segmentation:
+    mode: train
+    image_root: null
+    label_root: dataSet/MSRS/train/Segmentation_labels
+
+  fused_output_root: MSRS/Fusion
+
+training:
+  fusion:
+    batch_size: 4
+    test_batch_size: 1
+    num_workers: 4
+    test_num_workers: 4
+    lr_start: 0.001
+    lr_start_stage1: 0.001
+    lr_start_stage2: 0.0003
+    lr_decay: 0.75
+    lr_scheduler:
+      stage1:
+        mode: exp
+        decay: 0.75
+        min_lr: 0.0
+      stage2:
+        mode: late_decay
+        hold_epochs: 10
+        decay: 0.95
+        min_lr: 0.00005
+        plateau_factor: 0.5
+        plateau_patience: 5
+        plateau_threshold: 0.001
+        plateau_cooldown: 0
+    epochs: 100
+    log_interval: 100
+    split_without_seg: train
+    split_with_seg: train
+    seg_loss_weight: 1.0
+    seg_n_min_divisor: 8
+
+    # 基础融合损失
+    fusion_loss:
+      intensity_weight: 1.0   # 控制亮度/强度一致性的权重
+      gradient_weight: 10.0  # 控制梯度/边缘一致性的权重   
+      ssim_weight: 1.0  # 控制结构相似性的权重
+      # 多尺度融合损失，分别在半分辨率和四分之一分辨率计算融合损失并加权，鼓励模型在不同尺度上都能学习到有效的融合特征
+      multiscale:
+        enabled: false  # 是否启用多尺度融合损失
+        half_weight: 0.0
+        quarter_weight: 0.0
+    # 自适应融合损失关闭，如果启用则根据可靠性动态调整融合损失的权重，使模型更有针对性地学习融合特征，提升最终性能
+    adaptive_loss:
+      enabled: false
+      ir_intensity_gain: 0.5
+      vi_intensity_decay: 0.4
+      grad_gain: 0.5
+      contrast_gain: 0.5
+      contrast_weight: 0.0
+      contrast_kernel: 9
+    # 表示开启融合分支和分割分支之间的语义特征互蒸馏，并且引入了基于教师模型置信度、区域权重和可靠性权重的加权机制，以更有效地指导学生模型的学习。通过调整不同区域（前景、边界、背景）和不同可靠性条件下的对齐强度，可以让模型在训练过程中更有针对性地学习融合特征，提升最终的融合性能。
+    mutual_distill:
+      enabled: true                 # 第二阶段启用融合语义特征与分割语义特征的互蒸馏
+      weight: 0.02                 # mutual loss 总权重，若训练震荡可先降到 0.02
+      mid_weight: 0.5               # semantic_mid 对齐权重 中层语义特征对齐权重
+      high_weight: 1.0              # semantic_high 对齐权重 高层语义特征对齐权重
+      joint_update_seg: false        # 保留原互蒸馏设置，同时更新分割特征分支
+      seg_lr: 0.0001                # joint_update_seg=true 时分割模型学习率
+      weighted: true                # 使用 confidence-aware + region-weighted + reliability-aware 权重 互蒸馏不是全图平均，而是按空间区域加权平均
+      use_teacher_confidence: true  # teacher_conf 越高，互蒸馏越强   teacher 越自信的区域，蒸馏越强；teacher 不确定的地方，少学它，避免错误监督。
+      use_reliability_weight: true  # 使用 R_lum/R_vi/S_ir 构造可靠性权重，把 R_lum / R_vi / S_ir 这些可靠性图也加入互蒸馏权重
+
+
+      fg_weight: 0.8            # 前景区域语义对齐强度 0.8
+      bd_weight: 0.5                # 边界区域语义对齐强度
+      bg_weight: 0.5                # 背景区域语义对齐强度
+      ir_hard_weight: 0.2           # 可见光不可靠但红外显著区域的语义对齐强度
+      weight_clip: 2.0             # 每张图归一化后权重上限，防止局部权重过大
+
+    # 分割网络监督权重，控制分割分支的主监督损失和辅助监督损失的权重。通过适当调整这些权重，可以让模型在训练过程中更好地平衡主监督和辅助监督的影响，从而提升分割性能。
+    aux_seg:
+      enabled: false   # false -> true
+      main_weight: 1.0
+      half_weight: 0.3
+      quarter_weight: 0.1
+
+    # 表示开启 prior 蒸馏，且 prior 来源是 teacher 分割模型。
+    # 它会让融合网络预测/学习一种语义先验图，而不是只输出融合图像。
+    prior_distill:
+      enabled: true
+      source: teacher
+      key_class_ids: [1, 2, 3, 5, 7, 8]
+      teacher_input: main
+      weight: 0.5 # prior loss 权重，控制 prior 蒸馏在总损失中的影响力。通过调整这个权重，可以让模型在训练过程中更好地平衡融合图像的质量和语义先验的一致性，从而提升最终的融合性能。
+      seg_weak_weight: 1 # 0.0
+      foreground_weight: 0.7
+      background_weight: 0.3
+      half_weight: 0.8
+      quarter_weight: 0.2
+      boundary_weight: 0.5
+      target_mode: prob_morph
+      foreground_threshold: 0.5
+      boundary_kernel_size: 5
+      visualization:
+        enabled: true
+        interval: 10
+        split: val
+        output_dir: null
+        save_on_best_only: true
+
+  segmentation:
+    batch_size: 6
+    num_workers: 2
+    cropsize: [640, 480]
+    ignore_idx: 255
+    score_thres: 0.7
+    momentum: 0.9
+    weight_decay: 0.0005
+    lr_start: 0.01
+    max_iter: 80000
+    power: 0.9
+    warmup_steps: 1000
+    warmup_start_lr: 0.00001
+    iter_start_per_stage: 20000
+    iter_nums: 20000
+    msg_iter: 200
+    n_min_divisor: 16
+
+validation:
+  fusion:
+    enabled: true
+    split: val
+    batch_size: 1
+    num_workers: 4
+    save_last: true
+
+  segmentation:
+    enabled: true
+    mode: val
+    image_root: null
+    label_root: dataSet/MSRS/val/Segmentation_labels
+    batch_size: 1
+    num_workers: 2
+    save_last: true
+
+workflow:
+  fusion_output_split: train
+
+testing:
+  split: val
+  batch_size: 1
+  num_workers: 8
+  compute_metrics: true
+  fusion_model_path: null
+  fused_dir: Fusion_results/FusionLiteTeacherPriorMutualReliabilityWeighted/images
+  metrics_csv: Fusion_results/FusionLiteTeacherPriorMutualReliabilityWeighted/metrics.csv
+  segmentation:
+    save_pred: true
+    pred_dir: Segmentation_results/FusionLiteTeacherPriorMutualReliabilityWeighted/val
+    save_gray: true
+    save_color: true
+    save_overlay: true
+    overlay_alpha: 0.45
